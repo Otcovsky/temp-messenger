@@ -126,6 +126,7 @@ def add_blob_routes(app: FastAPI, cfg: Settings) -> None:
         if not ledger().allows(ip, cost):
             # Повтор уже загруженного файла квоту не тратит — пропускаем его к blob_reserve
             if not store().blob_available(blob_id):
+                app.state.stats.add("refused_file_quota")
                 return _error(507, "quota")
         res = store().blob_reserve(
             blob_id,
@@ -140,6 +141,7 @@ def add_blob_routes(app: FastAPI, cfg: Settings) -> None:
         if res == "exists":  # повтор после потерянного ответа — файл уже здесь
             return Response(status_code=200)
         if res == "quota":
+            app.state.stats.add("refused_file_quota")
             return _error(507, "quota")
         if res != "ok":
             return _error(409, res)
@@ -166,6 +168,8 @@ def add_blob_routes(app: FastAPI, cfg: Settings) -> None:
                 return _error(507, "storage")
             return _error(400, "incomplete")
         store().blob_complete(blob_id, cfg.blob_ttl_sec)
+        app.state.stats.add("files")
+        app.state.stats.add("file_bytes", size)
         return Response(status_code=201)
 
     @app.get("/blob/{blob_id}")

@@ -32,6 +32,8 @@ class Settings:
     rate_per_sec: float = float(os.environ.get("TM_RATE_PER_SEC", 20))
     rate_burst: int = _int("TM_RATE_BURST", 200)
     cleanup_interval_sec: int = _int("TM_CLEANUP_INTERVAL_SEC", 600)
+    # Как часто статистика (только суммы за сутки, см. stats.py) дописывается в базу
+    stats_flush_sec: int = _int("TM_STATS_FLUSH_SEC", 60)
     # Сколько ждать подписи после challenge. Клиенту хватает одного круга по сети (ключ уже в памяти),
     # а соединение без входа занимает место в nginx — чем короче, тем дороже держать их пачкой.
     auth_timeout_sec: int = _int("TM_AUTH_TIMEOUT_SEC", 5)

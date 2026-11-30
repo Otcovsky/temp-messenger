@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .config import Settings
 from .fcm import FCM_PREFIX, Fcm, FcmSend, seal
+from .stats import Stats
 from .store import Store
 
 log = logging.getLogger("temp_messenger.push")
@@ -176,9 +177,15 @@ def http_send(endpoint: str, authorization: str, ttl: int, body: bytes | None = 
 
 class Pusher:
     def __init__(
-        self, store: Store, cfg: Settings, send: PushSend | None = None, fcm_send: FcmSend | None = None
+        self,
+        store: Store,
+        cfg: Settings,
+        send: PushSend | None = None,
+        fcm_send: FcmSend | None = None,
+        stats: Stats | None = None,
     ):
         self.store = store
+        self.stats = stats
         self.cfg = cfg
         self.send = send or http_send
         self.vapid = Vapid(store, cfg.push_subject) if cfg.push_subject else None
@@ -234,6 +241,8 @@ class Pusher:
         if not waiting:
             return  # всё уже забрали — человек в приложении
         status = await self.deliver(owner, waiting[-1])  # о чём пуш, решает последнее из несобранных
+        if self.stats is not None:
+            self.stats.push(status)
         # Сколько прошло от прихода сообщения до ответа пуш-сервиса — чтобы искать задержки
         log.info(
             "push for a %s recipient took %.1fs (HTTP %s)",

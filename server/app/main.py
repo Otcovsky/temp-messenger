@@ -44,6 +44,7 @@ from .config import Settings, settings as default_settings
 from .fcm import FCM_PREFIX, FcmSend, key_valid, token_valid
 from .push import KINDS, Pusher, PushSend, endpoint_allowed, keys_valid
 from .quota import BlobLedger, SendBudget, ip_key
+from .stats import Stats
 from .store import RegisterResult, Store, message_cost
 
 log = logging.getLogger("temp_messenger")
@@ -163,17 +164,24 @@ def create_app(
         app.state.store = Store(cfg.db_path)
         app.state.blobs = BlobFiles(cfg.blob_dir)
         app.state.hub = Hub()
-        app.state.pusher = Pusher(app.state.store, cfg, push_send, fcm_send)
+        app.state.stats = Stats(app.state.store)
+        app.state.pusher = Pusher(app.state.store, cfg, push_send, fcm_send, stats=app.state.stats)
         app.state.send_budget = SendBudget(cfg.queue_bytes_per_ip, cfg.message_ttl_sec, cfg.queue_refund_window_sec)
         app.state.blob_ledger = BlobLedger(cfg.blob_quota_per_ip)
-        task = asyncio.create_task(cleanup_loop(app.state.store, app.state.blobs))
+        tasks = [
+            asyncio.create_task(cleanup_loop(app.state.store, app.state.blobs)),
+            asyncio.create_task(stats_loop(app.state.stats)),
+        ]
         try:
             yield
         finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            for task in tasks:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
             await app.state.pusher.close()
+            with contextlib.suppress(Exception):
+                app.state.stats.flush()  # не терять последнюю минуту при перезапуске
             app.state.store.close()
 
     async def cleanup_loop(store: Store, blobs: BlobFiles) -> None:
@@ -187,6 +195,14 @@ def create_app(
             except Exception:
                 log.exception("cleanup failed")
             await asyncio.sleep(cfg.cleanup_interval_sec)
+
+    async def stats_loop(stats: Stats) -> None:
+        while True:
+            await asyncio.sleep(cfg.stats_flush_sec)
+            try:
+                stats.flush()
+            except Exception:
+                log.exception("stats flush failed")
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     version = read_version(cfg.version_file)
@@ -236,6 +252,7 @@ def create_app(
             return
 
         pusher: Pusher = app.state.pusher
+        stats: Stats = app.state.stats
         conn = Connection(ws, owner, cfg)
         ready: dict = {"t": "ready"}
         if pusher.public_key:
@@ -243,6 +260,8 @@ def create_app(
         if pusher.fcm_enabled:
             ready["fcm"] = True
         await conn.send(ready)
+        # Android-приложение открывает клиент с https://localhost (TM_APP_ORIGINS), сайт — со своего адреса
+        stats.connected(owner, app=(ws.headers.get("origin") or "").rstrip("/") in cfg.app_origins)
         try:
             while True:
                 try:
@@ -251,6 +270,7 @@ def create_app(
                     await conn.send({"t": "error", "code": "bad_json"})
                     continue
                 if not conn.bucket.take():
+                    stats.add("rate_limited")
                     await conn.send({"t": "error", "code": "rate_limited", "ref": _ref(frame)})
                     continue
                 try:
@@ -261,6 +281,7 @@ def create_app(
             pass
         finally:
             hub.drop(conn)
+            stats.disconnected(owner)
 
     last_full_warning: float | None = None
 
@@ -276,6 +297,7 @@ def create_app(
             )
 
     async def handle(conn: Connection, frame: dict, store: Store, hub: Hub, pusher: Pusher) -> None:
+        stats: Stats = app.state.stats
         if not isinstance(frame, dict):
             raise ProtocolError("bad_frame")
         t = frame.get("t")
@@ -293,6 +315,10 @@ def create_app(
             res = store.register(mb, conn.owner, invite=invite)
             if res == RegisterResult.FORBIDDEN:
                 raise ProtocolError("forbidden", mb)
+            if res == RegisterResult.CREATED:
+                stats.add("new_mailboxes")
+                if store.mailbox_count(conn.owner) == 1:
+                    stats.add("new_users")  # первый ящик ключа: человек начал первый чат
             conn.mailboxes.add(mb)
             hub.add(mb, conn)
             await conn.send({"t": "registered", "mailbox": mb, "created": res == RegisterResult.CREATED})
@@ -345,6 +371,7 @@ def create_app(
                     continue
                 if not budget.allows(conn.ip, cost):
                     failed.append({"to": raw, "reason": "quota"})
+                    stats.add("refused_quota")
                     continue
                 res = store.enqueue(
                     raw, msg_id, payload, ttl, cfg.max_queue_per_mailbox, now, cfg.max_queue_bytes_total
@@ -353,12 +380,15 @@ def create_app(
                     warn_server_full()
                 if res == "stored":
                     budget.charge(conn.ip, (raw, msg_id), cost)
+                    stats.message(notify, len(payload.encode()))
                     online = bool(hub.subs.get(raw))
                     await hub.push(raw, {"t": "msg", "id": msg_id, "mailbox": raw, "payload": payload, "ts": now})
                     if notify:
                         pusher.notify(raw, msg_id, online, notify)
                 elif res != "duplicate":
                     failed.append({"to": raw, "reason": res})
+                    if res in ("queue_full", "server_full"):
+                        stats.add("refused_" + res)
             await conn.send({"t": "sent", "id": msg_id, "failed": failed})
 
         elif t == "ack":

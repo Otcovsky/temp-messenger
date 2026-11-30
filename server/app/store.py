@@ -63,6 +63,14 @@ CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
 );
+
+-- Статистика: только суммы за сутки (см. stats.py). Ни ключей, ни ящиков, ни адресов здесь нет.
+CREATE TABLE IF NOT EXISTS stats_daily (
+    day         TEXT NOT NULL,          -- YYYY-MM-DD по UTC
+    key         TEXT NOT NULL,          -- что считается: msg, users, files, ...
+    value       INTEGER NOT NULL,
+    PRIMARY KEY (day, key)
+);
 """
 
 
@@ -260,6 +268,12 @@ class Store:
     def has_mailboxes(self, owner: str) -> bool:
         return self.db.execute("SELECT 1 FROM mailboxes WHERE owner=? LIMIT 1", (owner,)).fetchone() is not None
 
+    def mailbox_count(self, owner: str, limit: int = 2) -> int:
+        """Сколько ящиков у ключа, но не больше limit (полный подсчёт не нужен)."""
+        return self.db.execute(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM mailboxes WHERE owner=? LIMIT ?)", (owner, limit)
+        ).fetchone()[0]
+
     def has_message(self, mailbox_id: str, msg_id: str) -> bool:
         """Сообщение ещё в очереди, то есть получатель его не подтвердил."""
         return (
@@ -298,6 +312,34 @@ class Store:
 
     def meta_set(self, key: str, value: str) -> None:
         self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)", (key, value))
+
+    # --- статистика ------------------------------------------------------
+
+    def stats_write(
+        self,
+        add: list[tuple[str, str, int]],
+        peak: list[tuple[str, str, int]],
+        keep_since: str,
+    ) -> None:
+        """add — (день, ключ, n): прибавить; peak — (день, ключ, n): оставить наибольшее.
+        Дни раньше keep_since стираются."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.executemany(
+                "INSERT INTO stats_daily(day, key, value) VALUES (?,?,?) "
+                "ON CONFLICT(day, key) DO UPDATE SET value = value + excluded.value",
+                add,
+            )
+            self.db.executemany(
+                "INSERT INTO stats_daily(day, key, value) VALUES (?,?,?) "
+                "ON CONFLICT(day, key) DO UPDATE SET value = MAX(value, excluded.value)",
+                peak,
+            )
+            self.db.execute("DELETE FROM stats_daily WHERE day < ?", (keep_since,))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     # --- файлы ----------------------------------------------------------
     # Порядок работы: blob_reserve → (запись на диск) → blob_complete или blob_abort.
