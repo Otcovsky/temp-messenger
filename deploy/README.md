@@ -51,6 +51,8 @@ bash deploy/stats.sh               # последние 14 суток; с маш
 bash deploy/stats.sh --days 60
 ```
 
+В Windows без Git Bash (из cmd или PowerShell): `deploy\stats.cmd` или `deploy\stats.cmd --days 60`.
+
 Или прямо на сервере: `cd ~/temp-messenger/server && TM_DB_PATH=../data/relay.sqlite3 .venv/bin/python -m app.stats`.
 Показывает, сколько за сутки (UTC) было людей (разных ключей доступа), новых, сколько прошло
 сообщений, звонков и файлов, пуши и отказы по квотам, плюс что лежит на сервере сейчас.
